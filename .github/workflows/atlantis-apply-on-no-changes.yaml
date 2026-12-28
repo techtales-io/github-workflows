@@ -27,9 +27,74 @@ jobs:
         with:
           egress-policy: audit
 
+      - name: verify all planned projects have no changes
+        id: verify
+        shell: bash
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+
+          body="${COMMENT_BODY:-}"
+          first_line="${body%%$'\n'*}"
+          eligible=false
+          reason="comment is not an Atlantis plan comment"
+
+          # Trailing `$` in the regex is a literal end-of-line anchor; SC2016 is a false positive.
+          # shellcheck disable=SC2016
+          single_plan_header_re='^Ran Plan for (project: `[^`]+` )?dir: `[^`]+` workspace: `[^`]+`$'
+
+          if [[ "$first_line" =~ ^Ran\ Plan\ for\ ([0-9]+)\ projects:$ ]]; then
+            expected_total="${BASH_REMATCH[1]}"
+            # Take the last "### Plan Summary" block; Atlantis appends this
+            # footer after all rendered project output. Its counts are computed
+            # by Atlantis itself from the parsed plan output of every project.
+            summary="$(printf '%s\n' "$body" | awk '
+              /^### Plan Summary$/ { want=1; next }
+              want && /^[[:space:]]*$/ { next }
+              want { found=1; last=$0; want=0 }
+              END { if (found) print last }
+            ')"
+            if [[ "$summary" =~ ^([0-9]+)\ projects,\ ([0-9]+)\ with\ changes,\ ([0-9]+)\ with\ no\ changes,\ ([0-9]+)\ failed$ ]]; then
+              total="${BASH_REMATCH[1]}"
+              changes="${BASH_REMATCH[2]}"
+              no_changes="${BASH_REMATCH[3]}"
+              failed="${BASH_REMATCH[4]}"
+              if (( total == expected_total && total > 0 && changes == 0 && failed == 0 && no_changes == total )); then
+                if grep -Eq '^\*\*(Plan|Apply) (Error|Failed)\*\*|^Changes to Outputs:' <<<"$body"; then
+                  reason="comment contains error/failure markers or output-only changes"
+                else
+                  eligible=true
+                  reason="all ${total} planned projects report no changes"
+                fi
+              else
+                reason="plan summary is not all no changes: ${summary}"
+              fi
+            else
+              reason="missing or unparseable Plan Summary footer"
+            fi
+          elif [[ "$first_line" =~ $single_plan_header_re ]]; then
+            # Single-project plan comments have no Plan Summary footer.
+            if grep -Eq '^No changes\. (Your infrastructure matches the configuration|Infrastructure is up-to-date)\.$' <<<"$body" \
+              && ! grep -Eq '^(Plan: [0-9]+ to |Changes to Outputs:)|^\*\*(Plan|Apply) (Error|Failed)\*\*|^This plan was not saved' <<<"$body"; then
+              eligible=true
+              reason="the single planned project reports no changes"
+            else
+              reason="single-project plan does not report a clean no-changes result"
+            fi
+          fi
+
+          echo "eligible=${eligible}" >> "$GITHUB_OUTPUT"
+          if [[ "$eligible" == true ]]; then
+            echo "::notice::Posting atlantis apply: ${reason}"
+          else
+            echo "::notice::Not posting atlantis apply: ${reason}"
+          fi
+
       # https://github.com/marketplace/actions/create-github-app-token
       - name: generate token
         id: generate-token
+        if: steps.verify.outputs.eligible == 'true'
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.github-app-id }}
@@ -37,16 +102,18 @@ jobs:
 
       # https://github.com/marketplace/actions/checkout
       - name: checkout repository
+        if: steps.verify.outputs.eligible == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           token: ${{ steps.generate-token.outputs.token }}
 
       # https://github.com/marketplace/actions/install-gh-cli
       - name: install github cli
-        if: ${{ !contains(inputs.runner, 'ubuntu') && !contains(inputs.runner, 'macos') && !contains(inputs.runner, 'windows') }}
+        if: ${{ steps.verify.outputs.eligible == 'true' && !contains(inputs.runner, 'ubuntu') && !contains(inputs.runner, 'macos') && !contains(inputs.runner, 'windows') }}
         uses: dev-hanz-ops/install-gh-cli-action@6089bdde54118ad7ca3d22053eb2d69387fd2779 # v0.3.0
 
       - name: comment on pr
+        if: steps.verify.outputs.eligible == 'true'
         run: gh pr comment ${{ github.event.issue.number }} --body "atlantis apply"
         env:
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
